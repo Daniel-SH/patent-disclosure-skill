@@ -147,14 +147,17 @@ def github_json(url: str, token: str | None, retries: int) -> object:
     raise RuntimeError(f"GitHub request failed after retries: {last_error}")
 
 
-def fetch_stargazers(repo: str, token: str | None, workers: int, retries: int) -> list[dict]:
+def fetch_stargazers(repo: str, token: str | None, workers: int, retries: int) -> tuple[int, list[dict]]:
     repo_url = f"{GITHUB_API}/repos/{repo}"
     repo_info = github_json(repo_url, token, retries)
     if not isinstance(repo_info, dict) or "stargazers_count" not in repo_info:
         raise RuntimeError(f"Could not read repository metadata for {repo}")
 
     total_stars = int(repo_info["stargazers_count"])
-    pages = max(1, math.ceil(total_stars / 100))
+    if total_stars == 0:
+        return total_stars, []
+
+    pages = math.ceil(total_stars / 100)
     print(f"Fetching {total_stars:,} stars from {repo} across {pages} pages")
 
     def fetch_page(page: int) -> tuple[int, list[dict]]:
@@ -183,7 +186,7 @@ def fetch_stargazers(repo: str, token: str | None, workers: int, retries: int) -
     else:
         executor.shutdown(wait=True)
 
-    return items
+    return total_stars, items
 
 
 def build_daily_points(items: list[dict]) -> list[tuple[dt.date, int]]:
@@ -215,8 +218,8 @@ def build_daily_points(items: list[dict]) -> list[tuple[dt.date, int]]:
 
 
 def nice_y_ticks(max_y: int) -> list[int]:
-    rough_step = max_y / 5
-    power = 10 ** math.floor(math.log10(rough_step)) if rough_step > 0 else 1
+    rough_step = max(1, max_y / 5)
+    power = 10 ** math.floor(math.log10(rough_step))
     step = power
     for multiplier in (1, 2, 5, 10):
         step = multiplier * power
@@ -288,9 +291,9 @@ def generate_svg(
     points: list[tuple[dt.date, int]],
     generated_at: dt.datetime | None = None,
 ) -> str:
-    start = points[0][0]
-    end = points[-1][0]
-    total = points[-1][1]
+    generated_at = generated_at or dt.datetime.now(dt.timezone.utc)
+    start = points[0][0] if points else generated_at.date()
+    end, total = points[-1] if points else (start, 0)
 
     width, height = 960, 560
     left, right, top, bottom = 82, 34, 72, 76
@@ -305,20 +308,6 @@ def generate_svg(
     def y_for(count: int) -> float:
         return top + plot_height - (count / max_y) * plot_height
 
-    reduced = []
-    last_day = None
-    for day, count in points:
-        if last_day is None or (day - last_day).days >= 2 or day == end:
-            reduced.append((day, count))
-            last_day = day
-
-    line_points = " ".join(f"{x_for(day):.1f},{y_for(count):.1f}" for day, count in reduced)
-    area_points = (
-        f"{left:.1f},{top + plot_height:.1f} "
-        f"{line_points} "
-        f"{x_for(end):.1f},{top + plot_height:.1f}"
-    )
-
     grid = []
     for tick in nice_y_ticks(max_y):
         if tick > max_y:
@@ -327,22 +316,49 @@ def generate_svg(
         grid.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width - right}" y2="{y:.1f}" stroke="#e5e7eb" stroke-width="1"/>')
         grid.append(f'<text x="{left - 12}" y="{y + 4:.1f}" text-anchor="end" font-size="12" fill="#6b7280">{tick:,}</text>')
 
-    for tick in x_axis_ticks(start, end, plot_width):
+    for tick in x_axis_ticks(start, end, plot_width) if points else []:
         x = x_for(tick)
         label = tick.strftime("%Y-%m") if tick.day == 1 else tick.strftime("%Y-%m-%d")
         text_anchor = "end" if tick == end else "middle"
         grid.append(f'<line x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{top + plot_height}" stroke="#f3f4f6" stroke-width="1"/>')
         grid.append(f'<text x="{x:.1f}" y="{height - 38}" text-anchor="{text_anchor}" font-size="12" fill="#6b7280">{html.escape(label)}</text>')
 
-    generated_at = generated_at or dt.datetime.now(dt.timezone.utc)
     updated = generated_at.strftime("%Y-%m-%d %H:%M UTC")
     escaped_repo = html.escape(repo, quote=True)
     total_text = f"{total:,}"
     font = "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    if points:
+        reduced = []
+        last_day = None
+        for day, count in points:
+            if last_day is None or (day - last_day).days >= 2 or day == end:
+                reduced.append((day, count))
+                last_day = day
+
+        line_points = " ".join(f"{x_for(day):.1f},{y_for(count):.1f}" for day, count in reduced)
+        area_points = (
+            f"{left:.1f},{top + plot_height:.1f} "
+            f"{line_points} "
+            f"{x_for(end):.1f},{top + plot_height:.1f}"
+        )
+        description = (
+            "Static star history chart generated from GitHub stargazer timestamps. "
+            f"The repository had {total_text} stars from {start.isoformat()} to {end.isoformat()} "
+            f"when generated at {updated}."
+        )
+        history = f'''<polygon points="{area_points}" fill="#38bdf8" opacity="0.16"/>
+    <polyline points="{line_points}" fill="none" stroke="#0284c7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon data-marker="latest-star-count" points="{star_polygon_points(x_for(end), y_for(total))}" fill="#dc2626" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round"/>'''
+    else:
+        description = "No stars yet."
+        history = (
+            f'<text x="{left + plot_width / 2:.1f}" y="{top + plot_height / 2:.1f}" '
+            'text-anchor="middle" font-size="16" fill="#6b7280">No stars yet</text>'
+        )
 
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">
   <title id="title">Star history for {escaped_repo}</title>
-  <desc id="desc">Static star history chart generated from GitHub stargazer timestamps. The repository had {total_text} stars from {start.isoformat()} to {end.isoformat()} when generated at {html.escape(updated)}.</desc>
+  <desc id="desc">{html.escape(description)}</desc>
   <rect width="100%" height="100%" rx="18" fill="#ffffff"/>
   <text x="{left}" y="34" font-family="{font}" font-size="24" font-weight="700" fill="#111827">Star History</text>
   <text x="{left}" y="58" font-family="{font}" font-size="13" fill="#6b7280">{escaped_repo} · {total_text} stars · generated {html.escape(updated)}</text>
@@ -355,9 +371,7 @@ def generate_svg(
     {''.join(grid)}
     <line x1="{left}" y1="{top}" x2="{left}" y2="{top + plot_height}" stroke="#d1d5db" stroke-width="1.2"/>
     <line x1="{left}" y1="{top + plot_height}" x2="{width - right}" y2="{top + plot_height}" stroke="#d1d5db" stroke-width="1.2"/>
-    <polygon points="{area_points}" fill="#38bdf8" opacity="0.16"/>
-    <polyline points="{line_points}" fill="none" stroke="#0284c7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    <polygon data-marker="latest-star-count" points="{star_polygon_points(x_for(end), y_for(total))}" fill="#dc2626" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round"/>
+    {history}
     <text x="{left}" y="{height - 16}" font-size="12" fill="#9ca3af">Source: GitHub stargazers API · Static snapshot to avoid third-party chart timeouts</text>
   </g>
 </svg>
@@ -412,8 +426,9 @@ def main() -> int:
     if "/" not in args.repo:
         raise SystemExit("--repo must be in owner/name form")
 
-    items = fetch_stargazers(args.repo, args.token, args.workers, args.retries)
-    points = build_daily_points(items)
+    total_stars, items = fetch_stargazers(args.repo, args.token, args.workers, args.retries)
+    points = build_daily_points(items) if total_stars else []
+    plotted_stars = points[-1][1] if points else 0
     output = pathlib.Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     generated_at = dt.datetime.now(dt.timezone.utc)
@@ -436,12 +451,12 @@ def main() -> int:
             )
         print(
             f"Wrote {output} and {versioned_output} with "
-            f"{points[-1][1]:,} stars and {len(points):,} daily points"
+            f"{plotted_stars:,} stars and {len(points):,} daily points"
         )
     else:
         print(
             f"Wrote {output} with "
-            f"{points[-1][1]:,} stars and {len(points):,} daily points"
+            f"{plotted_stars:,} stars and {len(points):,} daily points"
         )
     return 0
 
